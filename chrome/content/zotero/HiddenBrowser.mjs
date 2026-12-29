@@ -139,6 +139,7 @@ export class HiddenBrowser {
 	 * @param {String} source - HTTP URL, file: URL, or file path
 	 * @param {Object} [options]
 	 * @param {Boolean} [options.requireSuccessfulStatus]
+	 * @param {String} [options.referrer]
 	 * @returns {Promise<boolean>}
 	 */
 	async load(source, options) {
@@ -224,9 +225,13 @@ export class HiddenBrowser {
 			// Start the load from the parent process. A load started by the content process
 			// is restricted to URLs that process could load itself, which excludes blob: URLs
 			// created by chrome code.
-			this._browser.loadURI(Services.io.newURI(uri), {
+			let loadOptions = {
 				triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal()
-			});
+			};
+			if (options?.referrer) {
+				loadOptions.referrerInfo = Zotero.BrowserRequest.makeReferrerInfo(options.referrer, uri);
+			}
+			this._browser.loadURI(Services.io.newURI(uri), loadOptions);
 			await loadCompletePromise;
 		}
 		catch (e) {

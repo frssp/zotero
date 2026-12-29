@@ -946,6 +946,8 @@ describe("Zotero.Attachments", function () {
 		});
 		
 		beforeEach(async function () {
+			// The page requests are stubbed
+			Zotero.Prefs.set('findPDFs.useBrowser', false);
 			({ httpd } = await startHTTPServer(port));
 			httpd.registerFile(
 				pdfURL.substring(baseURL.length - 1),
@@ -1781,6 +1783,279 @@ describe("Zotero.Attachments", function () {
 			
 			assert.isFalse(attachment);
 			assert.equal(requests, 1);
+		});
+	});
+	
+	describe("Find Full Text in a browser", function () {
+		var httpd, baseURL, hits, passed;
+		
+		function handle(path, fn) {
+			httpd.registerPathHandler(path, {
+				handle(request, response) {
+					hits[path] = (hits[path] || 0) + 1;
+					response.setHeader('Content-Type', 'text/html', false);
+					response.setHeader('Cache-Control', 'no-store', false);
+					fn(request, response);
+				}
+			});
+		}
+		
+		function getHeader(request, name) {
+			return request.hasHeader(name) ? request.getHeader(name) : '';
+		}
+		
+		function hasPassed(request) {
+			return passed || getHeader(request, 'Cookie').includes('passed=1');
+		}
+		
+		function sendChallenge(response, script = '') {
+			response.setStatusLine(null, 403, 'Forbidden');
+			response.setHeader('cf-mitigated', 'challenge', false);
+			response.write(`<html><body><p>Checking</p><script>${script}</script></body></html>`);
+		}
+		
+		// Require a completed challenge
+		function handleProtected(path, send, script) {
+			handle(path, (request, response) => {
+				if (hasPassed(request)) {
+					send(response, request);
+				}
+				else {
+					sendChallenge(response, script);
+				}
+			});
+		}
+		
+		function sendPDF(response) {
+			response.setHeader('Content-Type', 'application/pdf', false);
+			response.write('%PDF-1.4\n%%EOF\n');
+		}
+		
+		function sendArticle(response) {
+			response.write('<html><head><title>Article</title>'
+				+ `<meta name="citation_title" content="Article"/>`
+				+ `<meta name="citation_pdf_url" content="${baseURL}pdf"/>`
+				+ '</head><body>Article</body></html>');
+		}
+		
+		async function createItem(path = 'article') {
+			let item = createUnsavedDataObject('item', { itemType: 'journalArticle', title: 'Test' });
+			item.setField('url', baseURL + path);
+			await item.saveTx();
+			return item;
+		}
+		
+		function find(item) {
+			return Zotero.Attachments.addAvailableFile(item, { methods: ['url'] });
+		}
+		
+		async function assertPDF(attachment) {
+			assert.ok(attachment);
+			assert.equal(attachment.attachmentContentType, 'application/pdf');
+			assert.match(await Zotero.File.getContentsAsync(attachment.getFilePath()), /^%PDF/);
+		}
+		
+		function getViewers() {
+			return [...Services.wm.getEnumerator('zotero:basicViewer')];
+		}
+		
+		async function waitForViewer() {
+			while (!getViewers().length) {
+				await Zotero.Promise.delay(20);
+			}
+			return getViewers()[0];
+		}
+		
+		beforeEach(async function () {
+			hits = {};
+			passed = false;
+			let port;
+			({ httpd, port } = await startHTTPServer());
+			baseURL = `http://127.0.0.1:${port}/`;
+			Zotero.Prefs.set('browserRequest.onLoadTimeout', 500);
+			Services.cookies.removeAll();
+		});
+		
+		afterEach(async function () {
+			for (let win of getViewers()) {
+				win.close();
+			}
+			await new Promise(resolve => httpd.stop(resolve));
+			Zotero.Prefs.clear('browserRequest.onLoadTimeout');
+			Zotero.Prefs.clear('browserRequest.timeout');
+			Zotero.Prefs.clear('findPDFs.useBrowser');
+			Services.cookies.removeAll();
+			Zotero.ProgressQueues.get('findFile')?.getDialog().close();
+		});
+		
+		it("should get a PDF from a page with a challenge that a browser passes on its own", async function () {
+			let script = "document.cookie = 'passed=1; path=/'; location.reload();";
+			handleProtected('/article', sendArticle, script);
+			let referrer;
+			handleProtected('/pdf', (response, request) => {
+				referrer = getHeader(request, 'Referer');
+				sendPDF(response);
+			});
+			await assertPDF(await find(await createItem()));
+			assert.equal(referrer, baseURL + 'article');
+			assert.lengthOf(getViewers(), 0);
+		});
+		
+		it("should get a PDF from a page that adds its PDF link with JavaScript", async function () {
+			handle('/article', (request, response) => {
+				response.write(`<html><head><title>Article</title></head><body><script>
+					setTimeout(() => {
+						let meta = document.createElement('meta');
+						meta.name = 'citation_pdf_url';
+						meta.content = '/pdf';
+						document.head.append(meta);
+					}, 100);
+				</script></body></html>`);
+			});
+			handle('/pdf', (request, response) => sendPDF(response));
+			await assertPDF(await find(await createItem()));
+		});
+		
+		it("should wait for a site that's slow to respond", async function () {
+			handle('/article', (request, response) => {
+				// Slow only in the browser, after the regular request
+				if (hits['/article'] == 1) {
+					response.setStatusLine(null, 403, 'Forbidden');
+					return;
+				}
+				response.processAsync();
+				setTimeout(() => {
+					sendArticle(response);
+					response.finish();
+				}, 1500);
+			});
+			handle('/pdf', (request, response) => sendPDF(response));
+			await assertPDF(await find(await createItem()));
+		});
+		
+		it("should get a PDF that the publisher wraps in an HTML page", async function () {
+			handle('/article', (request, response) => sendArticle(response));
+			handle('/pdf', (request, response) => {
+				response.write('<html><body><iframe src="/pdf-frame"></iframe></body></html>');
+			});
+			handle('/pdf-frame', (request, response) => sendPDF(response));
+			await assertPDF(await find(await createItem()));
+		});
+		
+		it("should get a PDF after the user completes a challenge in the viewer", async function () {
+			handleProtected('/article', sendArticle);
+			handleProtected('/pdf', sendPDF);
+			let promise = find(await createItem());
+			let win = await waitForViewer();
+			await Zotero.Promise.delay(1000);
+			assert.isUndefined(hits['/pdf']);
+			passed = true;
+			win.document.querySelector('browser').reload();
+			await assertPDF(await promise);
+			assert.lengthOf(getViewers(), 0);
+		});
+		
+		it("should get a PDF if a site returns to the article after a CAPTCHA for the PDF", async function () {
+			// Simulate a registered site, with a CAPTCHA identified by an element on the page
+			let entryStub = sinon.stub(Zotero.BrowserRequest, 'getEntryForURL')
+				.returns({ match: '127.0.0.1', captchaLocator: '#captcha-box' });
+			handle('/article', (request, response) => sendArticle(response));
+			handle('/pdf', (request, response) => {
+				if (hasPassed(request)) {
+					sendPDF(response);
+				}
+				else {
+					response.setStatusLine(null, 403, 'Forbidden');
+					response.write('<html><body><div id="captcha-box"></div></body></html>');
+				}
+			});
+			try {
+				let promise = find(await createItem());
+				let win = await waitForViewer();
+				let browser = win.document.querySelector('browser');
+				while (browser.currentURI.spec !== baseURL + 'pdf') {
+					await Zotero.Promise.delay(20);
+				}
+				await Zotero.Promise.delay(1000);
+				passed = true;
+				browser.loadURI(Services.io.newURI(baseURL + 'article'), {
+					triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal()
+				});
+				await assertPDF(await promise);
+				assert.lengthOf(getViewers(), 0);
+			}
+			finally {
+				entryStub.restore();
+			}
+		});
+		
+		it("shouldn't show the viewer again for a site after the user closes it", async function () {
+			handle('/article', (request, response) => sendChallenge(response));
+			handle('/article2', (request, response) => sendChallenge(response));
+			let items = [await createItem(), await createItem('article2')];
+			let openSpy = sinon.spy(Zotero, 'openInViewer');
+			try {
+				let promise = Zotero.Attachments.addAvailableFiles(
+					items,
+					{ methods: ['url'], sameDomainRequestDelay: 1 }
+				);
+				let win = await waitForViewer();
+				await Zotero.Promise.delay(500);
+				win.close();
+				await promise;
+				assert.equal(openSpy.callCount, 1);
+				// Regular request, hidden browser
+				assert.equal(hits['/article2'], 2);
+				assert.equal(items[0].numAttachments() + items[1].numAttachments(), 0);
+			}
+			finally {
+				openSpy.restore();
+			}
+		});
+		
+		it("shouldn't show the viewer for a 403 that isn't a challenge", async function () {
+			handle('/article', (request, response) => {
+				response.setStatusLine(null, 403, 'Forbidden');
+				response.write('<html><body>No access</body></html>');
+			});
+			let openSpy = sinon.spy(Zotero, 'openInViewer');
+			try {
+				assert.isFalse(await find(await createItem()));
+				assert.isFalse(openSpy.called);
+			}
+			finally {
+				openSpy.restore();
+			}
+		});
+		
+		it("shouldn't use a browser for a missing page or when disabled", async function () {
+			handle('/missing', (request, response) => {
+				response.setStatusLine(null, 404, 'Not Found');
+			});
+			handle('/article', (request, response) => sendChallenge(response));
+			let spy = sinon.spy(Zotero.BrowserRequest, 'downloadPDFFromPage');
+			try {
+				assert.isFalse(await find(await createItem('missing')));
+				Zotero.Prefs.set('findPDFs.useBrowser', false);
+				assert.isFalse(await find(await createItem()));
+				assert.isFalse(spy.called);
+			}
+			finally {
+				spy.restore();
+			}
+		});
+		
+		it("shouldn't repeat a request that fails after a redirect", async function () {
+			Zotero.Prefs.set('findPDFs.useBrowser', false);
+			handle('/redirect', (request, response) => {
+				response.setStatusLine(null, 302, 'Found');
+				response.setHeader('Location', baseURL + 'article', false);
+			});
+			handle('/article', (request, response) => {
+				response.setStatusLine(null, 403, 'Forbidden');
+			});
+			assert.isFalse(await find(await createItem('redirect')));
+			assert.equal(hits['/article'], 1);
 		});
 	});
 	
