@@ -1170,6 +1170,7 @@ Zotero.Attachments = new function () {
 	 * @param {String} [options.referrer]
 	 * @param {Boolean} [options.enforceFileType] - Delete file if not one of SUPPORTED_FILE_TYPES
 	 * @param {Boolean} [options.shouldDisplayCaptcha]
+	 * @param {Boolean} [options.noBrowser] - Don't retry in a browser if the file is bot-guarded
 	 * @param {Number} [options.errorDelayMax] - Passed to Zotero.HTTP.download()
 	 * @param {Boolean} [options.noRetryOnThrottle] - Passed to Zotero.HTTP.download()
 	 */
@@ -1204,7 +1205,8 @@ Zotero.Attachments = new function () {
 			}
 			// Custom handling for files that are bot-guarded via a JS redirect and/or that require
 			// a CAPTCHA
-			if (options.enforceFileType
+			if (!options.noBrowser
+					&& options.enforceFileType
 					// Thrown by _enforceFileType()
 					&& (e instanceof this.InvalidPDFException
 						// Thrown by HTTP.download()
@@ -1514,6 +1516,8 @@ Zotero.Attachments = new function () {
 		const SAME_DOMAIN_REQUEST_DELAY = options.sameDomainRequestDelay || 1000;
 		var queue;
 		
+		// Sites where the user has closed a challenge window during this run
+		var skipViewerHosts = new Set();
 		var domains = new Map();
 		function getDomainInfo(domain) {
 			var domainInfo = domains.get(domain);
@@ -1673,6 +1677,7 @@ Zotero.Attachments = new function () {
 					current.item,
 					current.urlResolvers,
 					{
+						skipViewerHosts,
 						onBeforeRequest: async function (url, noDelay) {
 							var domain = urlToDomain(url);
 							
@@ -1884,7 +1889,9 @@ Zotero.Attachments = new function () {
 					shouldDisplayCaptcha: true,
 					onAccessMethodStart: options.onAccessMethodStart,
 					onBeforeRequest: options.onBeforeRequest,
-					onRequestError: options.onRequestError
+					onAfterRequest: options.onAfterRequest,
+					onRequestError: options.onRequestError,
+					skipViewerHosts: options.skipViewerHosts
 				}
 			);
 			if (url) {
@@ -2021,6 +2028,52 @@ Zotero.Attachments = new function () {
 			}
 		}
 		
+		// Look for a file by loading a page in a browser, for sites that don't provide the page or
+		// the file in response to a regular request
+		var useBrowser = Zotero.Prefs.get('findPDFs.useBrowser');
+		var browserURLs = new Set();
+		var tryBrowser = async (url, urlResolver, referrer) => {
+			if (!useBrowser || browserURLs.has(normalizeURL(url))) {
+				return false;
+			}
+			browserURLs.add(normalizeURL(url));
+			try {
+				await beforeRequest(url);
+				let file = await Zotero.BrowserRequest.downloadPDFFromPage(
+					url,
+					path,
+					{
+						getFile: doc => _getFileFromPage(doc),
+						referrer,
+						allowViewer: options.shouldDisplayCaptcha,
+						skipViewerHosts: options.skipViewerHosts
+					}
+				);
+				if (!file) {
+					Zotero.debug(`No file found in browser on ${url}`);
+					return false;
+				}
+				await _enforceFileType(path);
+				afterRequest(url);
+				return {
+					title: file.title,
+					mimeType: 'application/pdf',
+					url: file.url,
+					props: urlResolver
+				};
+			}
+			catch (e) {
+				Zotero.debug(`Error getting file in browser from ${url}: ${e}\n\n${e.stack}`);
+				await IOUtils.remove(path, { ignoreAbsent: true });
+				return false;
+			}
+		};
+		// Whether a file that couldn't be downloaded might be available in a browser
+		function isBrowserError(e) {
+			return e instanceof Zotero.Attachments.InvalidPDFException
+				|| (e instanceof Zotero.HTTP.UnexpectedStatusException && e.status == 403);
+		}
+		
 		for (let i = 0; i < urlResolvers.length; i++) {
 			let urlResolver = urlResolvers[i];
 			
@@ -2088,6 +2141,7 @@ Zotero.Attachments = new function () {
 			// Try URL first if available
 			if (url) {
 				addTriedURL(url);
+				let shouldTryBrowser = false;
 				// Backoff loop
 				let tries = 3;
 				while (tries-- > 0) {
@@ -2099,7 +2153,12 @@ Zotero.Attachments = new function () {
 						await this.downloadFile(
 							url,
 							path,
-							{ ...options, errorDelayMax: 7500, noRetryOnThrottle: true }
+							{
+								...options,
+								errorDelayMax: 7500,
+								noRetryOnThrottle: true,
+								noBrowser: useBrowser
+							}
 						);
 						afterRequest(url);
 						return { url, props: urlResolver };
@@ -2109,8 +2168,15 @@ Zotero.Attachments = new function () {
 						if (handleRequestError(e)) {
 							continue;
 						}
+						shouldTryBrowser = isBrowserError(e);
 					}
 					break;
+				}
+				if (shouldTryBrowser) {
+					let file = await tryBrowser(url, urlResolver, urlResolver.referrer);
+					if (file) {
+						return file;
+					}
 				}
 			}
 			
@@ -2120,13 +2186,14 @@ Zotero.Attachments = new function () {
 				let title = null;
 				let mimeType = null;
 				let responseURL;
+				let nextURL = pageURL;
+				let doc;
+				let forbidden = false;
 				try {
 					Zotero.debug(`Looking for file on ${pageURL}`);
 					
-					let nextURL = pageURL;
 					let req;
 					let blob;
-					let doc;
 					let contentType;
 					let skip = false;
 					let domains = new Set();
@@ -2146,6 +2213,8 @@ Zotero.Attachments = new function () {
 						
 						// Backoff loop
 						let tries = 3;
+						// Don't process the previous response again if this request fails
+						req = null;
 						while (tries-- > 0) {
 							try {
 								await beforeRequest(nextURL, noDelay);
@@ -2167,10 +2236,13 @@ Zotero.Attachments = new function () {
 									noDelay = false;
 									continue;
 								}
+								forbidden = e instanceof Zotero.HTTP.UnexpectedStatusException
+									&& e.status == 403;
 							}
 							break;
 						}
-						afterRequest(nextURL);
+						// Don't run afterRequest() for pages, since a site that serves pages but keeps
+						// refusing files should still reach the consecutive-failures limit
 						if (!req) {
 							break;
 						}
@@ -2281,11 +2353,12 @@ Zotero.Attachments = new function () {
 						Zotero.debug("URL resolves directly to file");
 						await Zotero.File.putContentsAsync(path, blob);
 						await _enforceFileType(path);
+						afterRequest(responseURL);
 						return { url: responseURL, props: urlResolver };
 					}
 					// Otherwise translate the Document we parsed above
 					else if (doc) {
-						({ title, mimeType, url } = await Zotero.Utilities.Internal.getFileFromDocument(doc));
+						({ title, mimeType, url } = await _getFileFromPage(doc));
 					}
 				}
 				catch (e) {
@@ -2294,6 +2367,12 @@ Zotero.Attachments = new function () {
 				}
 				if (!url) {
 					Zotero.debug(`No file found on ${responseURL || pageURL}`);
+					if (forbidden || doc) {
+						let file = await tryBrowser(nextURL, urlResolver);
+						if (file) {
+							return file;
+						}
+					}
 					continue;
 				}
 				if (isTriedURL(url)) {
@@ -2304,7 +2383,12 @@ Zotero.Attachments = new function () {
 				addTriedURL(url);
 				
 				// Use the page we loaded as the referrer
-				let downloadOptions = Object.assign({}, options, { referrer: responseURL });
+				let downloadOptions = Object.assign(
+					{},
+					options,
+					{ referrer: responseURL, noBrowser: useBrowser }
+				);
+				let shouldTryBrowser = false;
 				// Backoff loop
 				let tries = 3;
 				while (tries-- >= 0) {
@@ -2319,13 +2403,54 @@ Zotero.Attachments = new function () {
 						if (handleRequestError(e)) {
 							continue;
 						}
+						shouldTryBrowser = isBrowserError(e);
 					}
 					break;
+				}
+				if (shouldTryBrowser) {
+					let file = await tryBrowser(nextURL, urlResolver);
+					if (file) {
+						return file;
+					}
 				}
 			}
 		}
 		return false;
 	};
+	
+	
+	/**
+	 * Get the file for an article page from its translator or, if that doesn't provide one (e.g.,
+	 * because a request it made was blocked), from the page itself
+	 *
+	 * @param {Document} doc
+	 * @return {Promise<Object>} - Object with 'url' and, if available, 'title' and 'mimeType', or
+	 *     an empty object if no file was found
+	 */
+	async function _getFileFromPage(doc) {
+		try {
+			let file = await Zotero.Utilities.Internal.getFileFromDocument(doc);
+			if (file.url) {
+				return file;
+			}
+		}
+		catch (e) {
+			Zotero.logError(e);
+		}
+		let url = doc.querySelector('meta[name="citation_pdf_url" i]')?.getAttribute('content');
+		if (url) {
+			try {
+				url = new URL(url, doc.location.href);
+				if (['http:', 'https:'].includes(url.protocol)) {
+					return { url: url.href, mimeType: 'application/pdf' };
+				}
+			}
+			catch (e) {
+				Zotero.logError(e);
+			}
+		}
+		return {};
+	}
 
 
 	/**

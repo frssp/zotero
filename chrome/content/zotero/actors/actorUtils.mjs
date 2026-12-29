@@ -40,3 +40,23 @@ export async function documentIsReady(document, { allowInteractiveAfter = false 
 		contentWindow.addEventListener("pagehide", onChange, { once: true });
 	});
 }
+
+/**
+ * Whether a response is a bot-protection challenge page rather than the requested content, based
+ * on the headers that the protection service sets on such pages
+ *
+ * @param {(name: string) => string | null} getResponseHeader - May throw if the header isn't set
+ * @returns {boolean}
+ */
+export function isChallengeResponse(getResponseHeader) {
+	let get = (name) => {
+		try {
+			return (getResponseHeader(name) || '').toLowerCase();
+		}
+		catch {
+			return '';
+		}
+	};
+	return get('cf-mitigated') === 'challenge'
+		|| ['challenge', 'captcha'].includes(get('x-amzn-waf-action'));
+}

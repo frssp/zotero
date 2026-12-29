@@ -441,6 +441,7 @@ Zotero.BrowserRequest = {
 	 * @param {(blob: Blob) => void} [opts.onPDF]
 	 * @param {{ host: string, name: string }} [opts.successCookie]
 	 * @param {number} [opts.userContextId]
+	 * @param {string} [opts.referrer]
 	 * @returns {Promise<void>}
 	 */
 	async _loadAndSettle(hiddenBrowser, url, opts = {}) {
@@ -452,20 +453,29 @@ Zotero.BrowserRequest = {
 		let pdfDeferred = Zotero.Promise.defer();
 		let cookieDeferred = Zotero.Promise.defer();
 		let pdfFound = false;
+		// A PDF can load in a frame after the page around it has settled, so once one starts,
+		// wait for it to finish
+		let pdfStarted = false;
 		let pdfHandler;
+		let progressListener;
 
 		if (opts.onPDF) {
-			pdfHandler = this._makePDFMIMETypeHandler(hiddenBrowser._browser, (blob) => {
-				pdfFound = true;
-				opts.onPDF(blob);
-				pdfDeferred.resolve();
-			});
+			pdfHandler = this._makePDFMIMETypeHandler(
+				hiddenBrowser._browser,
+				(blob) => {
+					pdfFound = true;
+					opts.onPDF(blob);
+					pdfDeferred.resolve();
+				},
+				() => pdfStarted = true
+			);
 			Zotero.MIMETypeHandler.addHandlers('application/pdf', pdfHandler, true);
 		}
 
 		try {
 			let currentUrl = '';
-			hiddenBrowser.webProgress.addProgressListener({
+			// Only a weak reference is kept to the listener, so hold on to it until we're done
+			progressListener = {
 				QueryInterface: ChromeUtils.generateQI([Ci.nsIWebProgressListener, Ci.nsISupportsWeakReference]),
 				async onLocationChange() {
 					let loc = hiddenBrowser.currentURI.spec;
@@ -473,16 +483,22 @@ Zotero.BrowserRequest = {
 						Zotero.debug(`BrowserRequest: A JS redirect occurred to ${loc}`);
 					}
 					currentUrl = loc;
-					Zotero.debug(`BrowserRequest: Page loaded at ${loc}; waiting ${onLoadTimeout}ms for further JS activity`);
-					await Zotero.Promise.delay(onLoadTimeout);
-					if (currentUrl === loc && !settled && !pdfFound) {
+					// The browser starts out on about:blank, so give a slow site time to respond
+					let delay = loc === 'about:blank' ? Math.max(onLoadTimeout, 15000) : onLoadTimeout;
+					Zotero.debug(`BrowserRequest: Page loaded at ${loc}; waiting ${delay}ms for further JS activity`);
+					await Zotero.Promise.delay(delay);
+					if (currentUrl === loc && !settled && !pdfStarted && !pdfFound) {
 						settled = true;
 						settleDeferred.resolve();
 					}
 				}
-			}, Ci.nsIWebProgress.NOTIFY_LOCATION);
+			};
+			hiddenBrowser.webProgress.addProgressListener(
+				progressListener,
+				Ci.nsIWebProgress.NOTIFY_LOCATION
+			);
 
-			hiddenBrowser.load(url);
+			hiddenBrowser.load(url, { referrer: opts.referrer });
 
 			let cookiePollInterval;
 			if (opts.successCookie) {
@@ -518,13 +534,16 @@ Zotero.BrowserRequest = {
 			}
 		}
 		finally {
+			if (progressListener) {
+				hiddenBrowser.webProgress?.removeProgressListener(progressListener);
+			}
 			if (pdfHandler) {
 				Zotero.MIMETypeHandler.removeHandlers('application/pdf', pdfHandler);
 			}
 		}
 	},
 
-	_makePDFMIMETypeHandler(browser, onPDFFound = () => 0) {
+	_makePDFMIMETypeHandler(browser, onPDFFound = () => 0, onPDFStart = () => 0) {
 		let isOurPDF, channelBrowser;
 		let trackedBrowser = browser;
 		return {
@@ -547,6 +566,9 @@ Zotero.BrowserRequest = {
 						isOurPDF = trackedBrowser === channelBrowser;
 					}
 				}
+				if (isOurPDF) {
+					onPDFStart();
+				}
 			},
 			onContent: async (blob, name) => {
 				if (isOurPDF) {
@@ -558,6 +580,262 @@ Zotero.BrowserRequest = {
 				return false;
 			}
 		};
+	},
+
+	/**
+	 * Get the referrer info for a load started from chrome code, sending what a browser would
+	 * for a link on the referring page. The default policy can't be used for that, because it
+	 * treats loads with the system principal as cross-origin.
+	 *
+	 * @param {string} referrer
+	 * @param {string} url - URL being loaded
+	 * @returns {nsIReferrerInfo}
+	 */
+	makeReferrerInfo(referrer, url) {
+		let ReferrerInfo = Components.Constructor(
+			"@mozilla.org/referrer-info;1",
+			"nsIReferrerInfo",
+			"init"
+		);
+		return new ReferrerInfo(
+			new URL(referrer).origin === new URL(url).origin
+				? Ci.nsIReferrerInfo.UNSAFE_URL
+				: Ci.nsIReferrerInfo.STRICT_ORIGIN,
+			true,
+			Services.io.newURI(referrer)
+		);
+	},
+
+	/**
+	 * Open an article page in a browser, find its PDF link, and download the PDF within the same
+	 * browser, so that the page's scripts run and the PDF request has the same cookies, referrer,
+	 * and user agent as the page
+	 *
+	 * This is slower than a regular request, so it should be used only after one has failed.
+	 *
+	 * If the site presents a challenge that the hidden browser doesn't get past on its own and
+	 * options.allowViewer is set, the page is shown to the user to complete it.
+	 *
+	 * @param {string} pageURL - Article page, or a PDF
+	 * @param {string} path - Path to save the PDF to
+	 * @param {object} options
+	 * @param {(doc: Document) => Promise<{url?: string, title?: string}>} options.getFile -
+	 *     Find the file for a page
+	 * @param {string} [options.referrer]
+	 * @param {boolean} [options.allowViewer=false]
+	 * @param {Set<string>} [options.skipViewerHosts] - Hosts not to show the viewer for. A host is
+	 *     added if the user closes the viewer or doesn't respond.
+	 * @returns {Promise<{url: string, title?: string}|false>} - False if the page has no PDF
+	 */
+	async downloadPDFFromPage(pageURL, path, options) {
+		// PDFs are captured with a global handler and the viewer needs the user's attention, so
+		// process one page at a time
+		let previous = this._downloadFromPagePromise;
+		let deferred = Zotero.Promise.defer();
+		this._downloadFromPagePromise = deferred.promise;
+		await previous;
+		try {
+			return await this._downloadPDFFromPage(pageURL, path, options);
+		}
+		finally {
+			deferred.resolve();
+		}
+	},
+
+	async _downloadPDFFromPage(pageURL, path, { getFile, referrer, allowViewer, skipViewerHosts }) {
+		Zotero.debug(`BrowserRequest: Looking for PDF in hidden browser at ${pageURL}`);
+
+		// If the user completes a challenge in the viewer, the resulting cookies are valid only
+		// for the viewer's user agent, so use the same one here
+		let customUserAgent = Zotero.VersionHeader.getPlainFirefoxUA();
+		let hiddenBrowser = new HiddenBrowser({ customUserAgent });
+		let challengeURL;
+		try {
+			await hiddenBrowser._createdPromise;
+			let blob;
+			let onPDF = foundBlob => blob = foundBlob;
+
+			await this._loadAndSettle(hiddenBrowser, pageURL, { onPDF, referrer });
+			let file = { url: pageURL };
+			if (!blob) {
+				if (await this._isChallengePage(hiddenBrowser._browser)) {
+					challengeURL = pageURL;
+				}
+				else {
+					file = await getFile(await hiddenBrowser.getDocument());
+					if (!file?.url) {
+						return false;
+					}
+					let currentURL = hiddenBrowser.currentURI.spec;
+					await this._loadAndSettle(
+						hiddenBrowser,
+						file.url,
+						{ onPDF, referrer: currentURL }
+					);
+					if (!blob && await this._isChallengePage(hiddenBrowser._browser)) {
+						challengeURL = currentURL;
+					}
+				}
+			}
+			if (blob) {
+				await Zotero.File.putContentsAsync(path, blob);
+				return file;
+			}
+		}
+		finally {
+			hiddenBrowser.destroy();
+		}
+
+		if (!challengeURL) {
+			return false;
+		}
+		let host = new URL(challengeURL).host;
+		if (!allowViewer || skipViewerHosts?.has(host)) {
+			Zotero.debug(`BrowserRequest: Not showing challenge at ${challengeURL}`);
+			return false;
+		}
+		try {
+			return await this._downloadPDFFromPageInViewer(
+				challengeURL,
+				path,
+				{ getFile, customUserAgent }
+			);
+		}
+		catch (e) {
+			skipViewerHosts?.add(host);
+			throw e;
+		}
+	},
+
+	/**
+	 * Show a page to the user until they've completed its challenge, and then find and download
+	 * its PDF in the same window
+	 *
+	 * Throws if the user closes the window or doesn't complete the challenge in time.
+	 */
+	async _downloadPDFFromPageInViewer(pageURL, path, { getFile, customUserAgent }) {
+		Zotero.debug(`BrowserRequest: Showing challenge to user at ${pageURL}`);
+		const onLoadTimeout = Zotero.Prefs.get('browserRequest.onLoadTimeout');
+		const timeout = Zotero.Prefs.get('browserRequest.timeout');
+		const pollInterval = 250;
+
+		let win;
+		let blob;
+		let pdfStarted = false;
+		let closed = false;
+		let wmListener = this._makeViewerCloseListener(() => closed = true);
+		let pdfHandler;
+		try {
+			Services.wm.addListener(wmListener);
+			await new Promise((resolve) => {
+				win = Zotero.openInViewer(pageURL, { customUserAgent });
+				win.addEventListener('load', resolve, { once: true });
+			});
+			let browser = win.document.querySelector('browser');
+			pdfHandler = this._makePDFMIMETypeHandler(
+				browser,
+				foundBlob => blob = foundBlob,
+				() => pdfStarted = true
+			);
+			Zotero.MIMETypeHandler.addHandlers('application/pdf', pdfHandler, true);
+			Zotero.Utilities.Internal.activate(win);
+
+			let file;
+			let fileTries = 0;
+			let sawFileChallenge = false;
+			let lastURL;
+			let stableSince;
+			let deadline = Date.now() + timeout;
+			// Set by pdfHandler
+			// eslint-disable-next-line no-unmodified-loop-condition
+			while (!blob) {
+				await Zotero.Promise.delay(pollInterval);
+				if (closed) {
+					throw new Error('BrowserRequest: User closed the viewer');
+				}
+				// Don't cut off a download that starts late because the challenge took a while
+				if (Date.now() > deadline + (pdfStarted ? timeout : 0)) {
+					throw new Error(`BrowserRequest: Viewer timed out after ${timeout}ms`);
+				}
+				if (pdfStarted) {
+					continue;
+				}
+				// Wait for a page other than the challenge to stop redirecting
+				let url = browser.currentURI.spec;
+				let isChallenge = await this._isChallengePage(browser);
+				if (isChallenge && file) {
+					sawFileChallenge = true;
+				}
+				if (url !== lastURL
+						|| url === 'about:blank'
+						|| browser.webProgress.isLoadingDocument
+						|| isChallenge) {
+					lastURL = url;
+					stableSince = Date.now();
+					continue;
+				}
+				if (Date.now() - stableSince < onLoadTimeout) {
+					continue;
+				}
+				// If the file URL led to another page, give up, unless that's just where the site went
+				// after a challenge (e.g., back to the article), in which case try the file again
+				if (file && (!sawFileChallenge || fileTries > 1)) {
+					return false;
+				}
+				if (!file) {
+					file = await getFile(await this._getDocument(browser));
+					if (!file?.url) {
+						return false;
+					}
+				}
+				fileTries++;
+				lastURL = null;
+				browser.loadURI(Services.io.newURI(file.url), {
+					triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
+					referrerInfo: this.makeReferrerInfo(url, file.url)
+				});
+			}
+			await Zotero.File.putContentsAsync(path, blob);
+			return file || { url: pageURL };
+		}
+		finally {
+			if (pdfHandler) {
+				Zotero.MIMETypeHandler.removeHandlers('application/pdf', pdfHandler);
+			}
+			Services.wm.removeListener(wmListener);
+			if (win && !closed) {
+				win.close();
+			}
+		}
+	},
+
+	/**
+	 * Whether a browser is showing a bot-protection challenge rather than the requested page
+	 */
+	async _isChallengePage(browser) {
+		let entry = this.getEntryForURL(browser.currentURI.spec);
+		if (entry?.captchaLocator && await this._browserMatchesSelector(browser, entry.captchaLocator)) {
+			return true;
+		}
+		try {
+			let actor = browser.browsingContext.currentWindowGlobal.getActor('PageData');
+			let channelInfo = await actor.sendQuery('channelInfo');
+			return !!channelInfo?.isChallenge;
+		}
+		catch (e) {
+			// The page can navigate away during the query
+			Zotero.logError(e);
+			return false;
+		}
+	},
+
+	async _getDocument(browser) {
+		let actor = browser.browsingContext.currentWindowGlobal.getActor('PageData');
+		let html = await actor.sendQuery('documentHTML');
+		return Zotero.HTTP.wrapDocument(
+			new DOMParser().parseFromString(html, 'text/html'),
+			browser.currentURI
+		);
 	},
 
 	/**

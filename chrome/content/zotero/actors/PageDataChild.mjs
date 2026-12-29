@@ -1,4 +1,4 @@
-import { documentIsReady } from "chrome://zotero/content/actors/actorUtils.mjs";
+import { documentIsReady, isChallengeResponse } from "chrome://zotero/content/actors/actorUtils.mjs";
 
 export class PageDataChild extends JSWindowActorChild {
 	async receiveMessage(message) {
@@ -40,7 +40,8 @@ export class PageDataChild extends JSWindowActorChild {
 					if (channel) {
 						return {
 							responseStatus: channel.responseStatus,
-							responseStatusText: channel.responseStatusText
+							responseStatusText: channel.responseStatusText,
+							isChallenge: isChallengeResponse(name => channel.getResponseHeader(name))
 						};
 					}
 				}
